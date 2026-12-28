@@ -1,189 +1,263 @@
 "use client";
 
 import { useState } from "react";
-import type { NextPage } from "next";
-import { formatEther } from "viem";
-import { useAccount } from "wagmi";
+import Link from "next/link";
 import { AddressInput } from "@scaffold-ui/components";
-import { IntegerInput } from "@scaffold-ui/debug-contracts";
-import { useDeployedContractInfo, useScaffoldReadContract, useScaffoldWriteContract } from "~~/hooks/scaffold-eth";
 import { useWatchBalance } from "@scaffold-ui/hooks";
+import type { NextPage } from "next";
+import { formatEther, isAddress, zeroAddress } from "viem";
+import { useAccount } from "wagmi";
+import {
+  useDeployedContractInfo,
+  useScaffoldReadContract,
+  useScaffoldWriteContract,
+  useTargetNetwork,
+} from "~~/hooks/scaffold-eth";
 import { getTokenPrice, multiplyTo1e18 } from "~~/utils/scaffold-eth/priceInWei";
 
-const TokenVendor: NextPage = () => {
-  const [toAddress, setToAddress] = useState("");
-  const [tokensToSend, setTokensToSend] = useState("");
-  const [tokensToBuy, setTokensToBuy] = useState<string | bigint>("");
-  const [isApproved, setIsApproved] = useState(false);
-  const [tokensToSell, setTokensToSell] = useState<string>("");
+type Mode = "Buy" | "Transfer" | "Sell";
 
-  const { address } = useAccount();
+const TokenVendor: NextPage = () => {
+  const [mode, setMode] = useState<Mode>("Buy");
+  const [recipient, setRecipient] = useState("");
+  const [amount, setAmount] = useState("");
+  const [problem, setProblem] = useState("");
+  const [pending, setPending] = useState(false);
+  const { address, chainId } = useAccount();
+  const { targetNetwork } = useTargetNetwork();
   const { data: yourTokenSymbol } = useScaffoldReadContract({
     contractName: "YourToken",
     functionName: "symbol",
   });
 
-  const { data: yourTokenBalance } = useScaffoldReadContract({
+  const { data: yourTokenBalance, refetch: reloadUser } = useScaffoldReadContract({
     contractName: "YourToken",
     functionName: "balanceOf",
     args: [address],
   });
 
   const { data: vendorContractData } = useDeployedContractInfo({ contractName: "Vendor" });
-  const { writeContractAsync: writeVendorAsync } = useScaffoldWriteContract({ contractName: "Vendor" });
-  const { writeContractAsync: writeYourTokenAsync } = useScaffoldWriteContract({ contractName: "YourToken" });
+  const { writeContractAsync: writeVendorAsync, isMining: vendorPending } = useScaffoldWriteContract({
+    contractName: "Vendor",
+  });
+  const { writeContractAsync: writeYourTokenAsync, isMining: tokenPending } = useScaffoldWriteContract({
+    contractName: "YourToken",
+  });
 
-  // const { data: vendorTokenBalance } = useScaffoldReadContract({
-  //   contractName: "YourToken",
-  //   functionName: "balanceOf",
-  //   args: [vendorContractData?.address],
-  // });
+  const { data: vendorTokenBalance, refetch: reloadStock } = useScaffoldReadContract({
+    contractName: "YourToken",
+    functionName: "balanceOf",
+    args: [vendorContractData?.address],
+  });
 
-  // const { data: vendorEthBalance } = useWatchBalance({ address: vendorContractData?.address });
+  const { data: vendorEthBalance } = useWatchBalance({ address: vendorContractData?.address, chain: targetNetwork });
 
-  // const { data: tokensPerEth } = useScaffoldReadContract({
-  //   contractName: "Vendor",
-  //   functionName: "tokensPerEth",
-  // });
+  const { data: tokensPerEth } = useScaffoldReadContract({
+    contractName: "Vendor",
+    functionName: "tokensPerEth",
+  });
+
+  const { data: walletEth } = useWatchBalance({ address, chain: targetNetwork });
+  const vendor = vendorContractData?.address;
+  const { data: allowance, refetch: reloadAllowance } = useScaffoldReadContract({
+    contractName: "YourToken",
+    functionName: "allowance",
+    args: [address, vendor],
+  });
+  const { data: owner } = useScaffoldReadContract({ contractName: "Vendor", functionName: "owner" });
+  const symbol = yourTokenSymbol ?? "GLD";
+  const units = multiplyTo1e18(amount);
+  const price = getTokenPrice(amount, tokensPerEth);
+  const stockEth = vendorEthBalance?.value;
+  const connected = Boolean(address && vendor && tokensPerEth && chainId === targetNetwork.id);
+  const isOwner = owner && address && address.toLowerCase() === owner.toLowerCase();
+  const canStock = isOwner && vendor && vendorTokenBalance === 0n && yourTokenBalance === multiplyTo1e18("1000");
+  const busy = pending || tokenPending || vendorPending;
+  const approved = allowance !== undefined && allowance >= units;
+  const needsApproval = mode === "Sell" && !approved;
+  const invalid = () => {
+    if (!address) return "Connect your wallet to trade.";
+    if (chainId !== targetNetwork.id) return "Switch your wallet to " + targetNetwork.name + ".";
+    if (!connected) return "Reading the vendor price...";
+    if (!amount) return "";
+    if (!units) return "Enter a positive token amount with up to 18 decimal places.";
+    if (mode === "Transfer") {
+      if (recipient && (!isAddress(recipient) || recipient === zeroAddress)) return "Enter a valid recipient address.";
+    } else if (!price) return "Use up to 16 decimal places for trades so the price is an exact number of wei.";
+    if (mode === "Buy") {
+      if (vendorTokenBalance !== undefined && units > vendorTokenBalance) return "Not enough tokens in the vendor.";
+      if (walletEth && price > walletEth.value) return "Not enough ETH in your wallet.";
+    } else {
+      if (yourTokenBalance !== undefined && units > yourTokenBalance) return "Not enough tokens in your wallet.";
+      if (mode === "Sell" && stockEth !== undefined && price > stockEth)
+        return "Vendor has insufficient ETH for this sale.";
+    }
+    return "";
+  };
+  const reason = invalid();
+  const ready =
+    connected &&
+    units > 0n &&
+    !reason &&
+    !busy &&
+    (mode !== "Transfer" || isAddress(recipient)) &&
+    (mode !== "Sell" || allowance !== undefined);
+
+  async function submit(action: Mode | "Approve" | "Withdraw") {
+    if (busy || !connected || !vendor || !address) return;
+    setProblem("");
+    setPending(true);
+    try {
+      let hash;
+      switch (action) {
+        case "Buy":
+          hash = await writeVendorAsync({ functionName: "buyTokens", value: price });
+          break;
+        case "Transfer":
+          if (!isAddress(recipient)) return;
+          hash = await writeYourTokenAsync({ functionName: "transfer", args: [recipient, units] });
+          break;
+        case "Approve":
+          hash = await writeYourTokenAsync({ functionName: "approve", args: [vendor, units] });
+          break;
+        case "Sell":
+          hash = await writeVendorAsync({ functionName: "sellTokens", args: [units] });
+          break;
+        case "Withdraw":
+          hash = await writeVendorAsync({ functionName: "withdraw" });
+      }
+      if (hash) {
+        if (action !== "Approve" && action !== "Withdraw") setAmount("");
+        if (action === "Transfer") setRecipient("");
+        await Promise.all([reloadUser(), reloadStock(), reloadAllowance()]);
+      }
+    } catch {
+      setProblem("Transaction not completed. Check the wallet message and balances, then try again.");
+    } finally {
+      setPending(false);
+    }
+  }
 
   return (
-    <>
-      <div className="flex items-center flex-col flex-grow pt-10">
-        <div className="flex flex-col items-center bg-base-100 shadow-lg shadow-secondary border-8 border-secondary p-6 mt-24 w-full max-w-lg">
-          <div className="text-xl">
-            Your token balance:{" "}
-            <div className="inline-flex items-center justify-center">
-              {parseFloat(formatEther(yourTokenBalance || 0n)).toFixed(4)}
-              <span className="font-bold ml-1">{yourTokenSymbol}</span>
-            </div>
-          </div>
-          {/* Vendor Balances */}
-          {/* <hr className="w-full border-secondary my-3" />
-          <div>
-            Vendor token balance:{" "}
-            <div className="inline-flex items-center justify-center">
-              {Number(formatEther(vendorTokenBalance || 0n)).toFixed(4)}
-              <span className="font-bold ml-1">{yourTokenSymbol}</span>
-            </div>
-          </div>
-          <div>
-            Vendor eth balance: {Number(formatEther(vendorEthBalance?.value || 0n)).toFixed(4)}
-            <span className="font-bold ml-1">ETH</span>
-          </div> */}
+    <div className="mx-auto w-full max-w-2xl px-4 py-9">
+      <h1 className="text-center text-3xl font-bold mb-2">Token Vendor</h1>
+      <p className="text-center mt-0">
+        1 ETH = {tokensPerEth?.toString() ?? "..."} {symbol}
+      </p>
+      <div className="bg-base-100 rounded-2xl shadow-md px-5 py-6 flex flex-col gap-5">
+        <div className="overflow-x-auto">
+          <table className="table w-full text-base">
+            <thead>
+              <tr>
+                <th>Balances</th>
+                <th>{symbol}</th>
+                <th>ETH</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th>Your wallet</th>
+                <td>{yourTokenBalance === undefined ? "-" : formatEther(yourTokenBalance)}</td>
+                <td>{walletEth ? formatEther(walletEth.value) : "-"}</td>
+              </tr>
+              <tr>
+                <th>Vendor</th>
+                <td>{vendorTokenBalance === undefined ? "-" : formatEther(vendorTokenBalance)}</td>
+                <td>{stockEth === undefined ? "-" : formatEther(stockEth)}</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
 
-        {/* Buy Tokens */}
-        {/* <div className="flex flex-col items-center space-y-4 bg-base-100 shadow-lg shadow-secondary border-8 border-secondary p-6 mt-8 w-full max-w-lg">
-          <div className="text-xl">Buy tokens</div>
-          <div>{tokensPerEth?.toString() || 0} tokens per ETH</div>
-
-          <div className="w-full flex flex-col space-y-2">
-            <IntegerInput
-              placeholder="amount of tokens to buy"
-              value={tokensToBuy.toString()}
-              onChange={value => setTokensToBuy(value)}
-              disableMultiplyBy1e18
-            />
-          </div>
-
+        {canStock && (
           <button
-            className="btn btn-secondary mt-2"
-            onClick={async () => {
-              try {
-                await writeVendorAsync({ functionName: "buyTokens", value: getTokenPrice(tokensToBuy, tokensPerEth) });
-              } catch (err) {
-                console.error("Error calling buyTokens function", err);
-              }
+            className="btn btn-outline"
+            disabled={busy || !connected}
+            onClick={() => {
+              setMode("Transfer");
+              setRecipient(vendor);
+              setAmount("1000");
+              setProblem("");
             }}
           >
-            Buy Tokens
+            Fill vendor inventory (1,000 {symbol})
           </button>
-        </div> */}
-
-        {!!yourTokenBalance && (
-          <div className="flex flex-col items-center space-y-4 bg-base-100 shadow-lg shadow-secondary border-8 border-secondary p-6 mt-8 w-full max-w-lg">
-            <div className="text-xl">Transfer tokens</div>
-            <div className="w-full flex flex-col space-y-2">
-              <AddressInput placeholder="to address" value={toAddress} onChange={value => setToAddress(value)} />
-              <IntegerInput
-                placeholder="amount of tokens to send"
-                value={tokensToSend}
-                onChange={value => setTokensToSend(value as string)}
-                disableMultiplyBy1e18
-              />
-            </div>
-
+        )}
+        <div className="join w-full">
+          {(["Buy", "Transfer", "Sell"] as const).map(item => (
             <button
-              className="btn btn-secondary"
-              onClick={async () => {
-                try {
-                  await writeYourTokenAsync({
-                    functionName: "transfer",
-                    args: [toAddress, multiplyTo1e18(tokensToSend)],
-                  });
-                } catch (err) {
-                  console.error("Error calling transfer function", err);
-                }
+              key={item}
+              type="button"
+              aria-pressed={mode === item}
+              disabled={busy}
+              className={`btn join-item flex-1 ${mode === item ? "btn-primary" : "btn-outline"}`}
+              onClick={() => {
+                setMode(item);
+                setProblem("");
               }}
             >
-              Send Tokens
+              {item}
             </button>
+          ))}
+        </div>
+        {mode === "Transfer" && (
+          <AddressInput value={recipient} onChange={setRecipient} placeholder="Recipient address" disabled={busy} />
+        )}
+        <div>
+          <label htmlFor="tokens" className="font-semibold">
+            {mode} amount ({symbol})
+          </label>
+          <input
+            id="tokens"
+            className="input input-bordered mt-2 w-full"
+            value={amount}
+            disabled={busy}
+            placeholder="0.00"
+            inputMode="decimal"
+            maxLength={40}
+            onChange={e => {
+              setProblem("");
+              setAmount(e.target.value.trim());
+            }}
+          />
+        </div>
+        {mode !== "Transfer" && (
+          <span>
+            {mode === "Buy" ? "You pay" : "You receive"}: {formatEther(price)} ETH before gas
+          </span>
+        )}
+        {mode === "Sell" && (
+          <span>
+            Approved for this vendor: {formatEther(allowance ?? 0n)} {symbol}
+          </span>
+        )}
+        {(reason || problem) && (
+          <div role="status" className="text-sm">
+            {reason || problem}
           </div>
         )}
-
-        {/* Sell Tokens */}
-        {/* {!!yourTokenBalance && (
-          <div className="flex flex-col items-center space-y-4 bg-base-100 shadow-lg shadow-secondary border-8 border-secondary p-6 mt-8 w-full max-w-lg">
-            <div className="text-xl">Sell tokens</div>
-            <div>{tokensPerEth?.toString() || 0} tokens per ETH</div>
-
-            <div className="w-full flex flex-col space-y-2">
-              <IntegerInput
-                placeholder="amount of tokens to sell"
-                value={tokensToSell}
-                onChange={value => setTokensToSell(value as string)}
-                disabled={isApproved}
-                disableMultiplyBy1e18
-              />
-            </div>
-
-            <div className="flex gap-4">
-              <button
-                className={`btn ${isApproved ? "btn-disabled" : "btn-secondary"}`}
-                onClick={async () => {
-                  try {
-                    await writeYourTokenAsync({
-                      functionName: "approve",
-                      args: [vendorContractData?.address, multiplyTo1e18(tokensToSell)],
-                    });
-                    setIsApproved(true);
-                  } catch (err) {
-                    console.error("Error calling approve function", err);
-                  }
-                }}
-              >
-                Approve Tokens
-              </button>
-
-              <button
-                className={`btn ${isApproved ? "btn-secondary" : "btn-disabled"}`}
-                onClick={async () => {
-                  try {
-                    await writeVendorAsync({ functionName: "sellTokens", args: [multiplyTo1e18(tokensToSell)] });
-                    setIsApproved(false);
-                  } catch (err) {
-                    console.error("Error calling sellTokens function", err);
-                  }
-                }}
-              >
-                Sell Tokens
-              </button>
-            </div>
-          </div>
-        )} */}
+        {mode === "Sell" && (
+          <button className="btn btn-outline" disabled={!ready || approved} onClick={() => submit("Approve")}>
+            Approve tokens
+          </button>
+        )}
+        <button className="btn btn-primary" disabled={!ready || needsApproval} onClick={() => submit(mode)}>
+          {busy ? "Waiting for transaction..." : mode + " tokens"}
+        </button>
+        {isOwner && (
+          <button
+            className="btn btn-outline"
+            disabled={!connected || busy || !stockEth}
+            onClick={() => submit("Withdraw")}
+          >
+            Withdraw vendor ETH
+          </button>
+        )}
+        <Link className="link text-center" href="/events">
+          View purchase and sale history
+        </Link>
       </div>
-    </>
+    </div>
   );
 };
-
 export default TokenVendor;

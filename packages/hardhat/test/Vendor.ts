@@ -213,6 +213,43 @@ describe("🚩 Challenge: 🏵 Token Vendor 🤖", function () {
         .withArgs(0, expectedEth);
     });
 
+    it("Checkpoint4: allowance must cover the entire sale and is consumed exactly once", async function () {
+      const { user, yourToken, yourTokenAddress } = await deployYourTokenFixture();
+      const { vendor, vendorAddress } = await deployVendorFixture(yourTokenAddress);
+      await yourToken.transfer(vendorAddress, INITIAL_SUPPLY);
+
+      const amount = ethers.parseEther("0.5");
+      await vendor.connect(user).buyTokens({ value: amount / 100n });
+      await expect(vendor.connect(user).sellTokens(amount)).to.be.revertedWithCustomError(
+        yourToken,
+        "ERC20InsufficientAllowance",
+      );
+      await yourToken.connect(user).approve(vendorAddress, amount - 1n);
+      await expect(vendor.connect(user).sellTokens(amount)).to.be.revertedWithCustomError(
+        yourToken,
+        "ERC20InsufficientAllowance",
+      );
+      expect(await yourToken.balanceOf(user.address)).to.equal(amount);
+      expect(await ethers.provider.getBalance(vendorAddress)).to.equal(amount / 100n);
+
+      await yourToken.connect(user).approve(vendorAddress, amount);
+      await vendor.connect(user).sellTokens(amount);
+      expect(await yourToken.allowance(user.address, vendorAddress)).to.equal(0n);
+      expect(await yourToken.balanceOf(vendorAddress)).to.equal(INITIAL_SUPPLY);
+      expect(await ethers.provider.getBalance(vendorAddress)).to.equal(0n);
+    });
+
+    it("Checkpoint4: rejects token dust instead of paying a rounded-down quote", async function () {
+      const { user, yourToken, yourTokenAddress } = await deployYourTokenFixture();
+      const { vendor, vendorAddress } = await deployVendorFixture(yourTokenAddress);
+      await yourToken.transfer(vendorAddress, INITIAL_SUPPLY);
+
+      await vendor.connect(user).buyTokens({ value: 2n });
+      await yourToken.connect(user).approve(vendorAddress, 200n);
+      await expect(vendor.connect(user).sellTokens(101n)).to.be.revertedWithCustomError(vendor, "InvalidTokenAmount");
+      expect(await yourToken.balanceOf(user.address)).to.equal(200n);
+    });
+
     it("Checkpoint4: approve + sellTokens returns correct ETH (and emits SellTokens)", async function () {
       const { user, yourToken, yourTokenAddress } = await deployYourTokenFixture();
       const { vendor, vendorAddress } = await deployVendorFixture(yourTokenAddress);
